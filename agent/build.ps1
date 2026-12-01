@@ -78,6 +78,7 @@ Invoke-OrThrow { & $py -m PyInstaller `
     --collect-all aioice `
     --collect-all pylibsrtp `
     --collect-all pystray `
+    --collect-all soundcard `
     audiobus_agent.py }
 
 $exe = Join-Path $PSScriptRoot "dist/audiobus-agent.exe"

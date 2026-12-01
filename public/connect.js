@@ -29,6 +29,8 @@ const fsDisconnectBtn = $("fsDisconnectBtn");
 const fsHint = $("fsHint");
 const sendFileBtn = $("sendFileBtn");
 const fsSendFileBtn = $("fsSendFileBtn");
+const sysAudioBtn = $("sysAudioBtn"); // toggle: hear the remote's system output (WASAPI loopback)
+const micAudioBtn = $("micAudioBtn"); // toggle: hear the remote's microphone
 const elevateBtn = $("elevateBtn"); // on-demand elevation toggle (elevate <-> de-elevate)
 let agentElevated = false; // agent's live capture mode (true = SYSTEM / secure-desktop), per its reports
 let elevWaiting = false; // showing the "waiting for approval on the remote" status during a no-PIN elevate
@@ -258,6 +260,9 @@ let dismissModal = null; // close() of the open confirmation dialog, or null
 let currentCode = null; // the session code (needed to fetch ICE servers)
 let pc = null; // RTCPeerConnection carrying the per-monitor video tracks
 let trackMids = {}; // offer m-line "mid" -> monitor index (from the agent)
+let audioMids = {}; // offer m-line "mid" -> audio source ("system" | "mic")
+const audioEls = {}; // source -> the <audio> element playing that remote track
+const audioOn = { system: false, mic: false }; // which sources the user has turned on
 let inputDC = null; // WebRTC data channel for low-latency input (null until the agent opens it)
 let inputPingTimer = null; // interval id for the input-latency probe
 let lastInputRtt = null; // most recent input round-trip (ms) measured over the data channel
@@ -1428,6 +1433,7 @@ async function handleOffer(msg) {
   // Map each media section (its SDP "mid") to the monitor it carries. Set AFTER
   // closePeer(), which clears trackMids, so the map is live when ontrack fires.
   trackMids = msg && msg.mids ? msg.mids : {};
+  audioMids = msg && msg.audioMids ? msg.audioMids : {};
 
   pc = new RTCPeerConnection({ iceServers });
 
@@ -1438,6 +1444,14 @@ async function handleOffer(msg) {
   };
 
   pc.ontrack = (e) => {
+    const trackMid = e.transceiver && e.transceiver.mid;
+    // Audio tracks (remote system output / mic) go to a hidden <audio> element, muted until the
+    // user turns that source on (the toggle click is the gesture that satisfies autoplay).
+    if (e.track.kind === "audio") {
+      const src = trackMid != null ? audioMids[trackMid] : null;
+      if (src) attachAudioTrack(src, e.track);
+      return;
+    }
     // Minimize the receiver's jitter buffer: for remote CONTROL, low latency matters
     // far more than smoothing out jitter, so target ~0 playout delay. jitterBufferTarget
     // is the current API; playoutDelayHint is the older Chromium fallback. Both no-op
@@ -1922,6 +1936,8 @@ function startSession(mons) {
   fsBtn.hidden = false;
   disconnectBtn.hidden = false;
   if (keysWrap) keysWrap.hidden = false;
+  if (sysAudioBtn) sysAudioBtn.hidden = false; // offer the remote-audio toggles while in a session
+  if (micAudioBtn) micAudioBtn.hidden = false;
   if (elevateBtn) {
     elevateBtn.hidden = false; // offer the on-demand elevation toggle while in a session
     settleElevateBtn(false);   // assume not elevated until the agent reports its mode (it does on start)
@@ -2001,6 +2017,7 @@ function endSession(keepStatus) {
   disconnectBtn.hidden = true;
   if (elevateBtn) { elevateBtn.hidden = true; settleElevateBtn(false); }
   elevWaiting = false;
+  resetAudio(); // stop playback, clear the <audio> sinks, hide the toggles
   clearClipGet(); clipFilesManifest = []; if (clipFilesWrap) clipFilesWrap.hidden = true;
   if (keysWrap) { keysWrap.hidden = true; if (keysMenu) keysMenu.hidden = true; }
   placeStatusInJoin(); // back on the join screen: status below the center card
@@ -2799,6 +2816,64 @@ if (keysBtn && keysMenu) {
   document.addEventListener("click", (e) => {
     if (!keysMenu.hidden && !keysWrap.contains(e.target)) closeKeysMenu();
   });
+}
+
+// ---------------- Remote audio ----------------
+// The agent always offers two audio tracks (system output + mic); each stays silent until the
+// user turns it on. attachAudioTrack binds an arriving track to a hidden <audio>; setAudioOn
+// tells the agent to start/stop capturing and (un)mutes playback. The toggle click is the user
+// gesture browsers require before audio may play.
+function attachAudioTrack(src, track) {
+  let el = audioEls[src];
+  if (!el) {
+    el = document.createElement("audio");
+    el.autoplay = true;
+    el.hidden = true;
+    document.body.appendChild(el);
+    audioEls[src] = el;
+  }
+  el.srcObject = new MediaStream([track]);
+  el.muted = !audioOn[src];
+  if (!el.muted) el.play().catch(() => {});
+}
+function setAudioOn(src, on) {
+  if (!inSession) return;
+  audioOn[src] = on;
+  send({ type: "audio", source: src, on }); // agent opens/closes just that capture
+  const el = audioEls[src];
+  if (el) {
+    el.muted = !on;
+    if (on) el.play().catch(() => {});
+  }
+  const btn = src === "system" ? sysAudioBtn : micAudioBtn;
+  if (btn) {
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.classList.toggle("active", on);
+  }
+}
+function resetAudio() {
+  for (const src of ["system", "mic"]) {
+    audioOn[src] = false;
+    const el = audioEls[src];
+    if (el) {
+      try { el.srcObject = null; } catch { /* ignore */ }
+      el.remove();
+      delete audioEls[src];
+    }
+    const btn = src === "system" ? sysAudioBtn : micAudioBtn;
+    if (btn) {
+      btn.setAttribute("aria-pressed", "false");
+      btn.classList.remove("active");
+      btn.hidden = true;
+    }
+  }
+  audioMids = {};
+}
+if (sysAudioBtn) {
+  sysAudioBtn.addEventListener("click", () => setAudioOn("system", !audioOn.system));
+}
+if (micAudioBtn) {
+  micAudioBtn.addEventListener("click", () => setAudioOn("mic", !audioOn.mic));
 }
 
 // Global drag guard (always on): stop the browser from navigating away — which would

@@ -752,7 +752,7 @@ _GUI_DPI_LOGGED = False   # one-time GUI-thread DPI-awareness + raw-rect diagnos
 _SHOT_SAVED = False       # one-time: save an mss screenshot on the first blocked click
 
 
-_AGENT_BUILD = "2026-11-27-sas3"  # AltGr glyphs type on the remote (altgr1) + fast (altgr2). Ctrl+Alt+Del: sas1/sas2 failed because SendSAS ONLY fires from a real session-0 SERVICE process, never from the SYSTEM cap-worker in the user session (log proved it: tcb=True, SendSAS called, no Winlogon switch). sas3: the secure-service now stays RESIDENT for the elevated session (keyed to the cap-worker's process handle) and calls SendSAS itself; the worker SETs a global event (_sas_event_name, by capport) that the service WAITs on. _trigger_sas signals it (direct SendSAS fallback non-elevated). Removed on de-elevate (worker exits) or SCM stop. Carries deskswitch1 + elevreason1 + elevdiag1 + stuckkey2 + elevwait1 + kbdfix1
+_AGENT_BUILD = "2026-12-01-audio2"  # NEW: remote audio + agent mic/audio indicator (audio2: the controlling banner gains a visible "🎤 MIC SHARED" / "🔊 AUDIO SHARED" suffix via _set_banner/_audio_suffix, and a mic turning on flashes a WARN status, so the person at the remote always sees it; _set_audio posts on_audio_state to the GUI). Two WebRTC audio tracks (AudioCaptureTrack) added to the pc: 'system' = WASAPI loopback (remote's output), 'mic' = microphone, via the `soundcard` lib, Opus-encoded by aiortc. Both OFF by default (yield silence) and opened only when the viewer toggles via {type:"audio",source,on} -> _set_audio -> track.enable; mic never records unasked. audioMids map (mid->system/mic) rides the offer like the video mids. Closed on _stop_stream. Carries sas3 + altgr2 + deskswitch1 + elevreason1 + elevdiag1 + stuckkey2 + elevwait1 + kbdfix1. Prior: sas3 AltGr glyphs type on the remote (altgr1) + fast (altgr2). Ctrl+Alt+Del: sas1/sas2 failed because SendSAS ONLY fires from a real session-0 SERVICE process, never from the SYSTEM cap-worker in the user session (log proved it: tcb=True, SendSAS called, no Winlogon switch). sas3: the secure-service now stays RESIDENT for the elevated session (keyed to the cap-worker's process handle) and calls SendSAS itself; the worker SETs a global event (_sas_event_name, by capport) that the service WAITs on. _trigger_sas signals it (direct SendSAS fallback non-elevated). Removed on de-elevate (worker exits) or SCM stop. Carries deskswitch1 + elevreason1 + elevdiag1 + stuckkey2 + elevwait1 + kbdfix1
 
 
 def _save_debug_shot(x, y):
@@ -1280,6 +1280,124 @@ class ScreenTrack(MediaStreamTrack):
         if arr is None:
             arr = np.zeros((2, 2, 3), dtype=np.uint8)  # keep the track alive
         return arr
+
+
+# 48 kHz stereo s16, 20 ms frames — matches Opus (aiortc's AUDIO_PTIME) so no resampling.
+_AUDIO_RATE = 48000
+_AUDIO_CH = 2
+_AUDIO_SAMPLES = 960                       # 20 ms @ 48 kHz
+_AUDIO_SILENCE = b"\x00" * (_AUDIO_SAMPLES * _AUDIO_CH * 2)   # samples * channels * 2 bytes (s16)
+
+
+class AudioCaptureTrack(MediaStreamTrack):
+    """A WebRTC audio track that streams the remote's system output ('system', WASAPI loopback)
+    or microphone ('mic') to the viewer, Opus-encoded by aiortc. The track is always present in the
+    offer but yields SILENCE until the viewer toggles it on (enable(True)) — so the mic is never
+    opened, and nothing is captured, without an explicit request. `audio_kind` tags the track so the
+    offer can tell the viewer which is which (mirrors ScreenTrack.mi)."""
+
+    kind = "audio"
+
+    def __init__(self, source):
+        super().__init__()
+        self.audio_kind = source           # "system" | "mic"
+        self._q = queue.Queue(maxsize=6)   # ~120 ms backlog cap -> bounded latency
+        self._enabled = False
+        self._stop = threading.Event()
+        self._thread = None
+        self._timestamp = 0
+        self._start = None
+
+    def enable(self, on):
+        on = bool(on)
+        if on and not self._enabled:
+            self._enabled = True
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._capture_loop, daemon=True,
+                                            name="audio-%s" % self.audio_kind)
+            self._thread.start()
+            _click_log("[diag audio %s ON]" % self.audio_kind)
+        elif not on and self._enabled:
+            self._enabled = False
+            self._stop.set()              # the recorder loop exits and closes the device
+            _drain_queue(self._q)
+            _click_log("[diag audio %s OFF]" % self.audio_kind)
+
+    def _capture_loop(self):
+        try:
+            import soundcard as sc
+        except Exception as e:
+            _click_log("[diag audio %s soundcard import failed %r]" % (self.audio_kind, e))
+            return
+        try:
+            if self.audio_kind == "system":
+                spk = sc.default_speaker()
+                dev = sc.get_microphone(id=str(spk.name), include_loopback=True)  # loopback = system out
+                in_ch = _AUDIO_CH
+            else:
+                dev = sc.default_microphone()
+                in_ch = 1
+            with dev.recorder(samplerate=_AUDIO_RATE, channels=in_ch,
+                              blocksize=_AUDIO_SAMPLES) as rec:
+                while not self._stop.is_set():
+                    data = rec.record(numframes=_AUDIO_SAMPLES)   # (samples, in_ch) float32 [-1, 1]
+                    if in_ch == 1:
+                        data = np.repeat(data, 2, axis=1)         # mono -> stereo
+                    i16 = (np.clip(data, -1.0, 1.0) * 32767.0).astype("<i2")
+                    buf = i16.tobytes()
+                    try:
+                        self._q.put_nowait(buf)
+                    except queue.Full:                            # viewer behind: drop the oldest
+                        _drain_one(self._q)
+                        try:
+                            self._q.put_nowait(buf)
+                        except queue.Full:
+                            pass
+        except Exception as e:
+            _click_log("[diag audio %s capture err %r]" % (self.audio_kind, e))
+
+    async def recv(self):
+        if self.readyState != "live":
+            self._stop.set()
+            raise MediaStreamError
+        # Canonical aiortc audio pacing: one 20 ms frame per call, PTS advancing by the sample count,
+        # slept to real time so the stream stays continuous whether or not capture is feeding it.
+        if self._start is None:
+            self._start = time.time()
+            self._timestamp = 0
+        else:
+            self._timestamp += _AUDIO_SAMPLES
+            wait = self._start + self._timestamp / _AUDIO_RATE - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+        buf = None
+        if self._enabled:
+            try:
+                buf = self._q.get_nowait()
+            except queue.Empty:
+                buf = None
+        frame = av.AudioFrame(format="s16", layout="stereo", samples=_AUDIO_SAMPLES)
+        frame.planes[0].update(buf if (buf is not None and len(buf) == len(_AUDIO_SILENCE))
+                               else _AUDIO_SILENCE)
+        frame.sample_rate = _AUDIO_RATE
+        frame.pts = self._timestamp
+        frame.time_base = fractions.Fraction(1, _AUDIO_RATE)
+        return frame
+
+
+def _drain_one(q):
+    try:
+        q.get_nowait()
+    except queue.Empty:
+        pass
+
+
+def _drain_queue(q):
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            return
 
 
 # ---------------------------------------------------------------------------
@@ -5034,6 +5152,8 @@ class NetClient:
         mtype = msg.get("type")
         if mtype == "want":
             self._set_wanted(msg.get("monitors"))
+        elif mtype == "audio":
+            self._set_audio(msg.get("source"), bool(msg.get("on")))
         elif mtype == "webrtc-answer":
             if self.pc:
                 try:
@@ -5559,6 +5679,15 @@ class NetClient:
                          else ScreenTrack(self, m["i"]))
                 self.pc.addTrack(track)
 
+            # Audio: one track for the remote's system output (WASAPI loopback), one for its mic.
+            # Always offered, but silent until the viewer toggles each on (see _set_audio) — nothing
+            # is captured and the mic never opens without an explicit request.
+            self._audio_tracks = {}
+            for _src in ("system", "mic"):
+                _atr = AudioCaptureTrack(_src)
+                self._audio_tracks[_src] = _atr
+                self.pc.addTrack(_atr)
+
             # With the child (pre-encoded) path, aiortc never re-encodes, so a viewer's
             # keyframe request (PLI/FIR -> sender._send_keyframe) must be forwarded to the
             # child or the viewer never gets a decodable frame. Wrap each video sender's
@@ -5609,11 +5738,15 @@ class NetClient:
             self._apply_bitrate()
 
             mids = {}
+            audio_mids = {}
             for tcv in self.pc.getTransceivers():
                 track = tcv.sender.track if tcv.sender else None
                 mi = getattr(track, "mi", None)
+                ak = getattr(track, "audio_kind", None)
                 if mi is not None and tcv.mid is not None:
                     mids[tcv.mid] = mi
+                elif ak is not None and tcv.mid is not None:
+                    audio_mids[tcv.mid] = ak    # mid -> "system" | "mic" (mirrors the video mids)
 
             sdp = self.pc.localDescription.sdp
             if (self._using_vchild and self.vchild is not None
@@ -5623,6 +5756,7 @@ class NetClient:
                 "type": "webrtc-offer",
                 "sdp": sdp,
                 "mids": mids,
+                "audioMids": audio_mids,
             }))
             return True
         except Exception:
@@ -5800,6 +5934,25 @@ class NetClient:
         if self.vchild is not None:
             self.vchild.set_wanted(self.wanted)
 
+    def _set_audio(self, source, on):
+        """Viewer toggled the remote's system output ('system') or microphone ('mic'). Open or close
+        just that capture; both default OFF, so nothing is recorded — and the mic never opens — until
+        the viewer explicitly turns it on here."""
+        tracks = getattr(self, "_audio_tracks", None)
+        if not tracks:
+            return
+        tr = tracks.get(source)
+        if tr is not None:
+            try:
+                tr.enable(on)
+            except Exception:
+                pass
+            # Show the person at the remote that their audio/mic is being shared (GUI thread).
+            try:
+                self.app.post(lambda s=source, o=bool(on): self.app.on_audio_state(s, o))
+            except Exception:
+                pass
+
     def scale_for(self, width):
         """Per-monitor downscale factor based on --scale / --max-width."""
         if self.args.scale:
@@ -5811,6 +5964,12 @@ class NetClient:
     async def _stop_stream(self):
         self.streaming = False
         self._release_held_buttons()
+        for _tr in getattr(self, "_audio_tracks", {}).values():
+            try:
+                _tr.enable(False)   # stop capture + close the mic / loopback when the session ends
+            except Exception:
+                pass
+        self._audio_tracks = {}
         self._reset_transfers()  # discard any in-flight file transfers for this session
         if self.blockrects_task:
             self.blockrects_task.cancel()
@@ -6728,7 +6887,7 @@ class App:
             # Re-show the connected UI at full color (no fade on a theme switch).
             self.action_row.pack(pady=(6, 14))
             self.stop_btn.set_fade(1.0)
-            self.banner.set_text(tr("agent.banner.controlling"))
+            self._set_banner("agent.banner.controlling")
             self.banner.set_fade_colors(BANNER_BG, BANNER_FG)
             self.banner.place(x=0, y=0, relwidth=1.0, height=self.banner_cover_h)
             tk.Misc.tkraise(self.banner)
@@ -6867,7 +7026,7 @@ class App:
         self._fade_stop(True)
         # Overlay the banner at the TOP of the window as a full-width strip that
         # covers the title AND the "This computer can be shared" subtitle; fade it in.
-        self.banner.set_text(tr("agent.banner.controlling"))
+        self._set_banner("agent.banner.controlling")
         self.banner.set_fade_colors(BG, BG)  # start blended with the background
         self.banner.place(x=0, y=0, relwidth=1.0, height=self.banner_cover_h)
         tk.Misc.tkraise(self.banner)  # window-stacking raise (Canvas.tkraise is tag_raise)
@@ -6904,6 +7063,8 @@ class App:
         # local=True  -> we ended the session (Stop button / window): "you closed it"
         # local=False -> the viewer disconnected on their own.
         self._connected = False
+        self._mic_shared = False   # audio/mic sharing ended with the session
+        self._sys_shared = False
         self._refresh_tray()  # grey the tray's Send file / Disconnect items again
         self._close_approval_dialog()  # e.g. the viewer left before we decided
         self._fade_banner(False)
@@ -6921,14 +7082,50 @@ class App:
         if not self._connected:
             return
         self.set_status(tr("agent.status.viewerInterrupted"), WARN)
-        self.banner.set_text(tr("agent.banner.viewerInterrupted"))
+        self._set_banner("agent.banner.viewerInterrupted")
 
     def on_viewer_restored(self):
         """The viewer is reachable again: restore the controlling status/banner."""
         if not self._connected:
             return
         self.set_status(tr("agent.status.connected"), GOOD)
-        self.banner.set_text(tr("agent.banner.controlling"))
+        self._set_banner("agent.banner.controlling")
+
+    def _audio_suffix(self):
+        """A visible banner tail while the remote's audio/mic is being streamed, so the person at the
+        remote always SEES it. Literal (not translated): the emoji carries the meaning. Mic first —
+        it is the privacy-sensitive one."""
+        parts = []
+        if getattr(self, "_mic_shared", False):
+            parts.append("🎤 MIC SHARED")
+        if getattr(self, "_sys_shared", False):
+            parts.append("🔊 AUDIO SHARED")
+        return ("   ·   " + "   ·   ".join(parts)) if parts else ""
+
+    def _set_banner(self, key):
+        """Set the controlling-session banner, always re-appending the audio/mic suffix so it survives
+        every banner change (connect, elevate, interrupt, theme switch)."""
+        self._banner_base = key
+        try:
+            self.banner.set_text(tr(key) + self._audio_suffix())
+        except Exception:
+            pass
+
+    def on_audio_state(self, source, on):
+        """GUI thread: the viewer turned the remote's system output ('system') or microphone ('mic')
+        on/off. Reflect it in the banner; a mic turning on also flashes a WARN status so it is
+        unmissable."""
+        if source == "mic":
+            self._mic_shared = bool(on)
+        elif source == "system":
+            self._sys_shared = bool(on)
+        else:
+            return
+        if not self._connected:
+            return
+        self._set_banner(getattr(self, "_banner_base", "agent.banner.controlling"))
+        if source == "mic" and on:
+            self.set_status("🎤 Your microphone is being shared", WARN)
 
     def on_capture_mode(self, system):
         """GUI thread: the live capture mode changed (viewer elevated/de-elevated). Show the remote
@@ -6943,13 +7140,13 @@ class App:
         self._capture_elevated = bool(system)
         if system:
             self.set_status(tr("agent.status.elevated"), GOOD)
-            self.banner.set_text(tr("agent.banner.elevated"))
+            self._set_banner("agent.banner.elevated")
         else:
             # De-elevated: revert the banner to normal, and show a centered, top-most NOTICE window (like
             # the Accept/Decline prompt) so the remote user clearly sees the privilege was dropped. It is a
             # single-OK notice that also auto-dismisses after a few seconds.
             self.set_status(tr("agent.status.deelevated"), WARN)
-            self.banner.set_text(tr("agent.banner.controlling"))
+            self._set_banner("agent.banner.controlling")
             try:
                 ActionDialog(
                     self.root, tr("agent.deelevate.body"),
