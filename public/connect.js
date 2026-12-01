@@ -29,9 +29,13 @@ const fsDisconnectBtn = $("fsDisconnectBtn");
 const fsHint = $("fsHint");
 const sendFileBtn = $("sendFileBtn");
 const fsSendFileBtn = $("fsSendFileBtn");
-const sysAudioBtn = $("sysAudioBtn"); // toggle: hear the remote's system output (WASAPI loopback)
-const micAudioBtn = $("micAudioBtn"); // toggle: hear the remote's microphone
-const elevateBtn = $("elevateBtn"); // on-demand elevation toggle (elevate <-> de-elevate)
+const sysAudioSwitch = $("sysAudioSwitch"); // toggle (Input-style switch): hear the remote's system output
+const sysAudioToggle = $("sysAudioToggle"); // its checkbox
+const micAudioSwitch = $("micAudioSwitch"); // toggle: hear the remote's microphone
+const micAudioToggle = $("micAudioToggle"); // its checkbox
+const elevateSwitch = $("elevateSwitch"); // on-demand elevation toggle (Input-style switch)
+const elevateToggle = $("elevateToggle"); // its checkbox
+let elevPendingTimer = null; // safety-net timer that clears the pending state if no capture-mode reply arrives
 let agentElevated = false; // agent's live capture mode (true = SYSTEM / secure-desktop), per its reports
 let elevWaiting = false; // showing the "waiting for approval on the remote" status during a no-PIN elevate
 const printerBtn = $("printerBtn"); // "Print to my PC": set up remote->local printer redirection
@@ -1936,11 +1940,11 @@ function startSession(mons) {
   fsBtn.hidden = false;
   disconnectBtn.hidden = false;
   if (keysWrap) keysWrap.hidden = false;
-  if (sysAudioBtn) sysAudioBtn.hidden = false; // offer the remote-audio toggles while in a session
-  if (micAudioBtn) micAudioBtn.hidden = false;
-  if (elevateBtn) {
-    elevateBtn.hidden = false; // offer the on-demand elevation toggle while in a session
-    settleElevateBtn(false);   // assume not elevated until the agent reports its mode (it does on start)
+  if (sysAudioSwitch) sysAudioSwitch.hidden = false; // offer the remote-audio toggles while in a session
+  if (micAudioSwitch) micAudioSwitch.hidden = false;
+  if (elevateSwitch) {
+    elevateSwitch.hidden = false; // offer the on-demand elevation toggle while in a session
+    settleElevateBtn(false);      // assume not elevated until the agent reports its mode (it does on start)
   }
   clearClipGet(); clipFilesManifest = []; updateClipFilesBtn(); // no remote clipboard files yet this session
   placeStatusInBar(); // connected: status returns to the top-left bar
@@ -2015,7 +2019,7 @@ function endSession(keepStatus) {
   joinEl.hidden = false;
   fsBtn.hidden = true;
   disconnectBtn.hidden = true;
-  if (elevateBtn) { elevateBtn.hidden = true; settleElevateBtn(false); }
+  if (elevateSwitch) { elevateSwitch.hidden = true; settleElevateBtn(false); }
   elevWaiting = false;
   resetAudio(); // stop playback, clear the <audio> sinks, hide the toggles
   clearClipGet(); clipFilesManifest = []; if (clipFilesWrap) clipFilesWrap.hidden = true;
@@ -2541,41 +2545,47 @@ if (sendFileBtn) sendFileBtn.addEventListener("click", onSendFileClick);
 if (fsSendFileBtn) fsSendFileBtn.addEventListener("click", onSendFileClick);
 if (fileInput) fileInput.addEventListener("change", onFileInputChange);
 
-// Paint the toggle for the CURRENT agentElevated value only (appearance, no pending/disabled state):
-// filled "on" + de-elevate label/title when elevated, outline + elevate label/title when not.
+// Paint the switch for the CURRENT agentElevated value (slider position + de-elevate/elevate label + title).
 function updateElevateBtn() {
-  if (!elevateBtn) return;
-  elevateBtn.classList.toggle("on", agentElevated);
-  elevateBtn.setAttribute("aria-pressed", agentElevated ? "true" : "false");
-  const lbl = elevateBtn.querySelector(".btn-label");
+  if (!elevateToggle) return;
+  elevateToggle.checked = agentElevated;   // programmatic set does NOT fire change, so no feedback loop
+  const lbl = elevateSwitch && elevateSwitch.querySelector(".btn-label");
   if (lbl) lbl.textContent = t(agentElevated ? "connect.btn.deelevate" : "connect.btn.elevate");
-  elevateBtn.title = t(agentElevated ? "connect.btn.deelevate.title" : "connect.btn.elevate.title");
+  if (elevateSwitch) elevateSwitch.title = t(agentElevated ? "connect.btn.deelevate.title" : "connect.btn.elevate.title");
 }
 
 // The agent confirmed its real capture mode (also sent after a FAILED swap, e.g. a cancelled UAC): settle
-// the button on the truth and clear the in-progress hint. Corrects an optimistic flip that didn't happen.
+// the switch on the truth and clear the in-progress hint. Corrects an optimistic flip that didn't happen.
 function settleElevateBtn(elevated) {
   agentElevated = !!elevated;
+  if (elevPendingTimer) { clearTimeout(elevPendingTimer); elevPendingTimer = null; }
+  if (elevateSwitch) elevateSwitch.classList.remove("pending");
+  if (elevateToggle) elevateToggle.disabled = false;
   updateElevateBtn();
-  if (elevateBtn) { elevateBtn.classList.remove("pending"); elevateBtn.disabled = false; }
 }
 
-function onElevateClick() {
+function onElevateChange() {
   // Toggle elevation. Elevating: the REMOTE user must approve a local dialog + UAC there. De-elevating:
-  // dropped immediately (no UAC). Flip the button OPTIMISTICALLY so it responds instantly, with a pending
-  // pulse; the agent's capture-mode reply then confirms it (or corrects it back if the swap didn't take).
-  if (!inSession) return;
-  const target = !agentElevated;
+  // dropped immediately (no UAC). The switch flips OPTIMISTICALLY (the user just moved it); show a pending
+  // pulse + a transitional label while we wait, then the agent's capture-mode reply settles it (or corrects
+  // it back if the swap didn't take).
+  if (!inSession) { elevateToggle.checked = agentElevated; return; }
+  const target = elevateToggle.checked;
   send({ type: target ? "request-elevation" : "request-deelevation" });
-  agentElevated = target;
-  updateElevateBtn();
-  elevateBtn.classList.add("pending");
-  elevateBtn.disabled = true;
-  setTimeout(() => {
-    if (elevateBtn) { elevateBtn.disabled = false; elevateBtn.classList.remove("pending"); }
-  }, 15000); // safety net only; the capture-mode reply normally clears this far sooner
+  agentElevated = target;                                   // optimistic; the slider is already at target
+  elevateSwitch.classList.add("pending");
+  elevateToggle.disabled = true;                            // no further toggling until it settles
+  const lbl = elevateSwitch.querySelector(".btn-label");
+  if (lbl) lbl.textContent = target ? "Elevating…" : "Dropping…";   // transitional label for this period
+  if (elevPendingTimer) clearTimeout(elevPendingTimer);
+  elevPendingTimer = setTimeout(() => {                     // safety net; the capture-mode reply clears it sooner
+    elevPendingTimer = null;
+    if (elevateSwitch) elevateSwitch.classList.remove("pending");
+    if (elevateToggle) elevateToggle.disabled = false;
+    updateElevateBtn();
+  }, 15000);
 }
-if (elevateBtn) elevateBtn.addEventListener("click", onElevateClick);
+if (elevateToggle) elevateToggle.addEventListener("change", onElevateChange);
 
 // The remote user copied files (CF_HDROP). The toolbar button (with a count) opens a popover listing each
 // file as a chip you can DRAG OUT to your local Explorer/desktop (Chromium DownloadURL) or click to download.
@@ -2845,11 +2855,8 @@ function setAudioOn(src, on) {
     el.muted = !on;
     if (on) el.play().catch(() => {});
   }
-  const btn = src === "system" ? sysAudioBtn : micAudioBtn;
-  if (btn) {
-    btn.setAttribute("aria-pressed", on ? "true" : "false");
-    btn.classList.toggle("active", on);
-  }
+  const cb = src === "system" ? sysAudioToggle : micAudioToggle;
+  if (cb) cb.checked = on;   // keep the Input-style switch in sync (also for programmatic calls)
 }
 function resetAudio() {
   for (const src of ["system", "mic"]) {
@@ -2860,20 +2867,18 @@ function resetAudio() {
       el.remove();
       delete audioEls[src];
     }
-    const btn = src === "system" ? sysAudioBtn : micAudioBtn;
-    if (btn) {
-      btn.setAttribute("aria-pressed", "false");
-      btn.classList.remove("active");
-      btn.hidden = true;
-    }
+    const cb = src === "system" ? sysAudioToggle : micAudioToggle;
+    if (cb) cb.checked = false;
+    const sw = src === "system" ? sysAudioSwitch : micAudioSwitch;
+    if (sw) sw.hidden = true;
   }
   audioMids = {};
 }
-if (sysAudioBtn) {
-  sysAudioBtn.addEventListener("click", () => setAudioOn("system", !audioOn.system));
+if (sysAudioToggle) {
+  sysAudioToggle.addEventListener("change", () => setAudioOn("system", sysAudioToggle.checked));
 }
-if (micAudioBtn) {
-  micAudioBtn.addEventListener("click", () => setAudioOn("mic", !audioOn.mic));
+if (micAudioToggle) {
+  micAudioToggle.addEventListener("change", () => setAudioOn("mic", micAudioToggle.checked));
 }
 
 // Global drag guard (always on): stop the browser from navigating away — which would

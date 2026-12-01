@@ -137,19 +137,37 @@
           <div id="printRemoteMenu" class="keys-menu" hidden role="menu"></div>
         </div>
         <input id="printFileInput" type="file" hidden />
-        <button id="elevateBtn" class="btn" hidden type="button" aria-pressed="false"
-                title="Request elevated access (UAC, secure desktop)">
-          <svg class="btn-ico"><use href="#ico-shield" /></svg>
+        <label id="elevateSwitch" class="kb-switch" hidden
+               data-i18n-attr="title:connect.btn.elevate.title">
+          <span class="kb-row">
+            <svg class="btn-ico"><use href="#ico-shield" /></svg>
+            <span class="switch">
+              <input type="checkbox" id="elevateToggle" />
+              <span class="slider"></span>
+            </span>
+          </span>
           <span class="btn-label" data-i18n="connect.btn.elevate">Elevate</span>
-        </button>
-        <button id="sysAudioBtn" class="btn" hidden type="button" aria-pressed="false"
-                title="Hear the remote's audio">
-          <span class="btn-label">🔊 Audio</span>
-        </button>
-        <button id="micAudioBtn" class="btn" hidden type="button" aria-pressed="false"
-                title="Hear the remote's microphone">
-          <span class="btn-label">🎤 Mic</span>
-        </button>
+        </label>
+        <label id="sysAudioSwitch" class="kb-switch" hidden title="Hear the remote's audio">
+          <span class="kb-row">
+            <span class="sw-emoji" aria-hidden="true">🔊</span>
+            <span class="switch">
+              <input type="checkbox" id="sysAudioToggle" />
+              <span class="slider"></span>
+            </span>
+          </span>
+          <span class="btn-label">Audio</span>
+        </label>
+        <label id="micAudioSwitch" class="kb-switch" hidden title="Hear the remote's microphone">
+          <span class="kb-row">
+            <span class="sw-emoji" aria-hidden="true">🎤</span>
+            <span class="switch">
+              <input type="checkbox" id="micAudioToggle" />
+              <span class="slider"></span>
+            </span>
+          </span>
+          <span class="btn-label">Mic</span>
+        </label>
         <div id="clipFilesWrap" class="keys-wrap" hidden>
           <button id="clipFilesBtn" class="btn" type="button"
                   data-i18n-attr="title:connect.btn.clipFiles"

@@ -229,6 +229,8 @@ pre code { background: none; padding: 0; }
 /* Elevate toggle mid-swap (clicked, waiting for the agent to confirm the new mode): dim + pulse so the
    delay — mostly the remote UAC prompt on elevate — reads as "working", not "stuck". */
 .btn.pending { opacity: 0.55; animation: btn-pulse 1s ease-in-out infinite; }
+.kb-switch.pending { opacity: 0.55; animation: btn-pulse 1s ease-in-out infinite; }
+.kb-switch.pending .switch input { cursor: default; }
 @keyframes btn-pulse { 50% { opacity: 0.85; } }
 .btn.big { padding: 14px 22px; font-size: 16px; }
 
@@ -413,6 +415,11 @@ body.app {
   font-weight: 600;
   line-height: 1.1;
   color: var(--muted);
+}
+/* Emoji glyph standing in for an icon on the audio/mic switches (no sprite icon for those). */
+.kb-switch .sw-emoji {
+  font-size: 15px;
+  line-height: 1;
 }
 .switch {
   position: relative;
