@@ -752,7 +752,7 @@ _GUI_DPI_LOGGED = False   # one-time GUI-thread DPI-awareness + raw-rect diagnos
 _SHOT_SAVED = False       # one-time: save an mss screenshot on the first blocked click
 
 
-_AGENT_BUILD = "2026-12-01-audio2"  # NEW: remote audio + agent mic/audio indicator (audio2: the controlling banner gains a visible "🎤 MIC SHARED" / "🔊 AUDIO SHARED" suffix via _set_banner/_audio_suffix, and a mic turning on flashes a WARN status, so the person at the remote always sees it; _set_audio posts on_audio_state to the GUI). Two WebRTC audio tracks (AudioCaptureTrack) added to the pc: 'system' = WASAPI loopback (remote's output), 'mic' = microphone, via the `soundcard` lib, Opus-encoded by aiortc. Both OFF by default (yield silence) and opened only when the viewer toggles via {type:"audio",source,on} -> _set_audio -> track.enable; mic never records unasked. audioMids map (mid->system/mic) rides the offer like the video mids. Closed on _stop_stream. Carries sas3 + altgr2 + deskswitch1 + elevreason1 + elevdiag1 + stuckkey2 + elevwait1 + kbdfix1. Prior: sas3 AltGr glyphs type on the remote (altgr1) + fast (altgr2). Ctrl+Alt+Del: sas1/sas2 failed because SendSAS ONLY fires from a real session-0 SERVICE process, never from the SYSTEM cap-worker in the user session (log proved it: tcb=True, SendSAS called, no Winlogon switch). sas3: the secure-service now stays RESIDENT for the elevated session (keyed to the cap-worker's process handle) and calls SendSAS itself; the worker SETs a global event (_sas_event_name, by capport) that the service WAITs on. _trigger_sas signals it (direct SendSAS fallback non-elevated). Removed on de-elevate (worker exits) or SCM stop. Carries deskswitch1 + elevreason1 + elevdiag1 + stuckkey2 + elevwait1 + kbdfix1
+_AGENT_BUILD = "2026-12-01-audio4"  # audio4: MIC MULTI-CHANNEL FIX. Windows input meter moves for 'Varios micrófonos (Realtek(R) Audio)' but our capture read peak=0 at channels=1 -> the Realtek aggregate carries the real mic on a NON-zero channel. Now _capture_loop opens the mic at its NATIVE channel count (dev.channels) and SUMS all channels to mono before stereo-upmix, so signal on any channel survives. Diag logs native_ch + post-sum peak. Prior: audio3 (mic diag). # audio3: MIC DIAGNOSTICS. System audio works but mic is silent with NO capture error, so the mic recorder opens + records but yields ~zeros. Added _capture_loop logging: the chosen mic device name + all mics (`[diag audio mic dev=.. mics=..]`) and the per-block peak level for the first ~3s (`[diag audio mic block=N shape=.. peak=..]`). Likely Windows mic-privacy blocking desktop apps (loopback is unaffected -> system audio works) or no/muted default mic. Prior: audio2 (remote audio + agent mic indicator). # NEW: remote audio + agent mic/audio indicator (audio2: the controlling banner gains a visible "🎤 MIC SHARED" / "🔊 AUDIO SHARED" suffix via _set_banner/_audio_suffix, and a mic turning on flashes a WARN status, so the person at the remote always sees it; _set_audio posts on_audio_state to the GUI). Two WebRTC audio tracks (AudioCaptureTrack) added to the pc: 'system' = WASAPI loopback (remote's output), 'mic' = microphone, via the `soundcard` lib, Opus-encoded by aiortc. Both OFF by default (yield silence) and opened only when the viewer toggles via {type:"audio",source,on} -> _set_audio -> track.enable; mic never records unasked. audioMids map (mid->system/mic) rides the offer like the video mids. Closed on _stop_stream. Carries sas3 + altgr2 + deskswitch1 + elevreason1 + elevdiag1 + stuckkey2 + elevwait1 + kbdfix1. Prior: sas3 AltGr glyphs type on the remote (altgr1) + fast (altgr2). Ctrl+Alt+Del: sas1/sas2 failed because SendSAS ONLY fires from a real session-0 SERVICE process, never from the SYSTEM cap-worker in the user session (log proved it: tcb=True, SendSAS called, no Winlogon switch). sas3: the secure-service now stays RESIDENT for the elevated session (keyed to the cap-worker's process handle) and calls SendSAS itself; the worker SETs a global event (_sas_event_name, by capport) that the service WAITs on. _trigger_sas signals it (direct SendSAS fallback non-elevated). Removed on de-elevate (worker exits) or SCM stop. Carries deskswitch1 + elevreason1 + elevdiag1 + stuckkey2 + elevwait1 + kbdfix1
 
 
 def _save_debug_shot(x, y):
@@ -1336,13 +1336,36 @@ class AudioCaptureTrack(MediaStreamTrack):
                 in_ch = _AUDIO_CH
             else:
                 dev = sc.default_microphone()
-                in_ch = 1
+                # Capture ALL the device's native channels, not just channel 0. The Realtek "Various
+                # microphones" aggregate carries the real mic on a NON-zero channel, so channels=1 read
+                # a silent channel (Windows' own meter moved, but our capture was 0). We sum the
+                # channels below so the signal on any one of them survives.
+                in_ch = max(1, int(getattr(dev, "channels", 1) or 1))
+                try:
+                    _click_log("[diag audio mic dev=%r native_ch=%s mics=%r]"
+                               % (getattr(dev, "name", "?"), getattr(dev, "channels", "?"),
+                                  [getattr(m, "name", "?") for m in sc.all_microphones()]))
+                except Exception:
+                    pass
+            _blk = 0
             with dev.recorder(samplerate=_AUDIO_RATE, channels=in_ch,
                               blocksize=_AUDIO_SAMPLES) as rec:
                 while not self._stop.is_set():
                     data = rec.record(numframes=_AUDIO_SAMPLES)   # (samples, in_ch) float32 [-1, 1]
-                    if in_ch == 1:
+                    if getattr(data, "ndim", 2) == 1:
+                        data = data.reshape(-1, 1)
+                    if self.audio_kind == "mic" and data.shape[1] > 1:
+                        data = data.sum(axis=1, keepdims=True)    # mix every mic channel -> mono
+                    if data.shape[1] == 1:
                         data = np.repeat(data, 2, axis=1)         # mono -> stereo
+                    if _blk < 150 and _blk % 25 == 0:   # first ~3 s, every ~0.5 s: is there signal?
+                        try:
+                            _pk = float(np.max(np.abs(data))) if getattr(data, "size", 0) else 0.0
+                            _click_log("[diag audio %s block=%d peak=%.4f]"
+                                       % (self.audio_kind, _blk, _pk))
+                        except Exception:
+                            pass
+                    _blk += 1
                     i16 = (np.clip(data, -1.0, 1.0) * 32767.0).astype("<i2")
                     buf = i16.tobytes()
                     try:
